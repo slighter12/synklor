@@ -233,22 +233,36 @@ type Runner interface {
         │
         ▼
 [2. System One 外部供應鏈安檢 (Supply-Chain Gatekeeper)]
-  ├─ 比對 lockfile diff (go.mod / package.json / requirements.txt)
+  ├─ 比對 lockfile diff (go.mod / go.sum / package.json / package-lock.json / requirements.txt；其他格式一律視為可疑)
   ├─ 無新增套件 ──► 直接放行 (使用共用本地唯讀 Cache)
   └─ 有新增套件 ──► 外部確定性程式抽取套件 metadata (來源、版本、install scripts)，不採信主模型 justification
-                      ├─ 常見安全標準套件 ──► 寫入 decisions.jsonl 並放行
+                      ├─ 設定檔 trusted_packages 內且無任何風險標記 ──► 寫入 decisions.jsonl 並放行
                       └─ 非常見 / 可疑套件 ──► 觸發 [Checkpoint 2: WAITING_DEP_APPROVAL] 暫停等人確認
         │
         ▼
 [3. 消費端沙盒 Script Runner (bubblewrap + 複合指令)]
-  ├─ 在 GCE Linux 以 bubblewrap 隔離執行 (隱藏 $HOME、預設斷網、白名單 env、.git read-only)
+  ├─ 在 GCE Linux 以 bubblewrap 隔離執行 (隱藏 $HOME、斷網、白名單 env、.git read-only)
   ├─ 單次執行複合確定性指令 (gofmt && go vet && go test -race) + 強制 context.WithTimeout / Setpgid 強殺
   └─ 完整原始 log 寫入 .synklor/runs/<id>/logs/test-round-N.log (不進主 Agent Context)
         │
         ▼
 [4. 輕量摘要小 Agent (Log Dehydrator)]
-  └─ 測試失敗或 Log 過長時，濃縮為結構化 TestReport JSON (passed, duration_ms, failed_tests, locations, condensed_trace)
+  ├─ 由 Go 程式確定性地濃縮為 TestReport JSON (passed, duration_ms, failed_tests, locations, condensed_trace)
+  └─ 若設定 tester_summarizer 角色，失敗時由小模型補上 summary 欄位；它無法更動 passed 或其他欄位
 ```
+
+#### `bubblewrap` 沙盒（實測 bwrap 0.11.1 / Ubuntu 26.04）
+
+* Ubuntu 的 `kernel.apparmor_restrict_unprivileged_userns=1` 會擋一般程式建立 user namespace，但發行版內建的 `/etc/apparmor.d/bwrap-userns-restrict` profile 允許 `/usr/bin/bwrap` 無特權執行。`Preflight` 會實際執行一次沙盒；**不可用時直接報錯，沒有「無沙盒」降級模式**。
+* 每個指令各自在全新沙盒執行：`--unshare-all --unshare-user --disable-userns --cap-drop ALL --die-with-parent --new-session`，只掛載唯讀的 `/usr` 與必要的 `/etc` 檔案，`/etc/hosts`、`/etc/passwd` 為合成內容，`HOME=/home/tester` 為空目錄。
+* Worktree 以 overlay 掛載於 `/workspace`：測試可寫入，但寫入內容於結束後丟棄、不會回到主機；`.git` 為唯讀。Repository 的 git 目錄不掛載（其 `config` 可能含憑證），因此測試內無法對本專案執行 git 指令，Go 專案須設 `GOFLAGS=-buildvcs=false`。
+* 工具鏈與快取以 `mounts` 明確列出（`ro` 或 `overlay`）；等於或包含使用者家目錄的掛載會被拒絕。Go 安裝於 `$HOME` 下時需另列 `GOROOT`。
+* 沙盒離線，核准的新套件須先由人類下載到共用快取。
+* 限制：未設定記憶體與行程數上限；overlay 寫入佔用記憶體。
+
+#### Checker 不可變守衛的判定
+
+`protected_path`（CI／Linter 設定、Base 測試檔）、`new_skip`（Go 以語法樹判斷，含 `f := t.Skip`；Python／JS 以樣式判斷，含 `.only`）、`fewer_assertions`、`new_test_main`（可偽造 exit code）、`missing_test`（Base Commit 執行過的測試消失，涵蓋 build tag、巢狀 module、提早 `os.Exit`）。每項違規以 `kind:path` 為鍵，人類可逐項放行。`go test -json` 中有失敗測試時，即使 exit code 為 0 仍判定失敗。
 
 ### 3.5 外迴圈拓撲、峰值回滾與 6 大熔斷檢查點 (`internal/engine`)
 
