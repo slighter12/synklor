@@ -1,0 +1,50 @@
+# Synklor runtime artifacts (worktrees, ledgers, specs, audit/test logs, locks)
+.synklor/
+synklor-*/
+synklor.lock
+*.pid
+*.log
+
+# Build & Go artifacts
+/bin/
+/synklor
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+go.work
+go.work.sum
+
+# Local override configs, agent state & secrets
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+CLAUDE.local.md
+AGENTS.override.md
+.claude/settings.local.json
+.claude/projects/
+.codex/config.toml
+.codex/auth.json
+.pi/
+*.pem
+*.key
+credentials.json
+
+# OS & editor files
+.DS_Store
+._*
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+tmp/
+.tmp/
