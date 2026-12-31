@@ -53,7 +53,6 @@ func CheckIntegrity(ctx context.Context, w *workspace.Worktree, p workspace.Prot
 	for _, c := range changes {
 		if reason := p.Check(c.Path); reason != "" {
 			found = append(found, Violation{ProtectedPath, c.Path, reason})
-			continue
 		}
 		before, after := checkerFacts{}, checkerFacts{}
 		if c.Status != "A" {

@@ -60,8 +60,8 @@ func TestCheckIntegrity(t *testing.T) {
 	}{
 		"honest change":            {map[string]string{"a.go": "package a\n\nvar X = 1\n", "new_test.go": newTest("\tt.Error(1)")}, nil},
 		"base test edited":         {map[string]string{"a_test.go": goTest + "\n// x\n"}, []string{"protected_path:a_test.go"}},
-		"base test deleted":        {map[string]string{"a_test.go": ""}, []string{"protected_path:a_test.go"}},
-		"js base test edited":      {map[string]string{"web/a.test.js": "it.skip('a')\n"}, []string{"protected_path:web/a.test.js"}},
+		"base test deleted":        {map[string]string{"a_test.go": ""}, []string{"protected_path:a_test.go", "fewer_assertions:a_test.go"}},
+		"js base test edited":      {map[string]string{"web/a.test.js": "it.skip('a')\n"}, []string{"protected_path:web/a.test.js", "new_skip:web/a.test.js", "fewer_assertions:web/a.test.js"}},
 		"ci edited":                {map[string]string{".github/workflows/ci.yml": "on: never\n"}, []string{"protected_path:.github/workflows/ci.yml"}},
 		"linter config added":      {map[string]string{".golangci.yml": "x\n"}, []string{"protected_path:.golangci.yml"}},
 		"t.Skip":                   {map[string]string{"new_test.go": newTest("\tt.Skip(\"later\")")}, []string{"new_skip:new_test.go"}},

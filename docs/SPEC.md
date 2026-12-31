@@ -16,7 +16,7 @@
 * **防失憶三層記憶（Event-Sourced Memory）**：將「不可異動規格（Immutable Spec）」與「中途決策軌跡（Append-Only Decision Ledger）」獨立於對話歷史之外，每輪編譯精簡版 `active-context.md` 注入頂層 Context，徹底免疫 Context Compaction 造成的授權失憶。
 * **雙端硬隔離與沙盒內零憑證（Writer + Consumer Isolation）**：
   * **寫入端（Writer）**：利用 Go 1.24+ 標準庫 `os.Root`（`os.OpenRoot`）鎖死 Git Worktree 讀寫邊界；`.git` 對所有角色、所有階段一律不可讀寫，且引擎自身的 git 指令以 `core.hooksPath=/dev/null`、`core.fsmonitor=false` 執行，防惡意 git hook 逃逸。
-    * **API 子集限制（實測 `go doc os.Root` 與 `$GOROOT/api/go1.24.txt`、`go1.25.txt`）**：Go 1.24 的 `os.Root` 只有 `Create/Open/OpenFile/OpenRoot/Mkdir/Remove/Stat/Lstat/FS/Name/Close`；`ReadFile/WriteFile/MkdirAll/RemoveAll/Rename/Readlink/Symlink/Chmod` 等自 Go 1.25 才提供。`go.mod` 宣告 `go 1.24`，因此只使用 1.24 子集，僅 `Readlink` 以 build tag 分流。
+    * **API 子集限制（實測 `go doc os.Root` 與 `$GOROOT/api/go1.24.txt`、`go1.25.txt`）**：Go 1.24 的 `os.Root` 只有 `Create/Open/OpenFile/OpenRoot/Mkdir/Remove/Stat/Lstat/FS/Name/Close`；`ReadFile/WriteFile/MkdirAll/RemoveAll/Rename/Readlink/Symlink/Chmod` 等自 Go 1.25 才提供。`go.mod` 宣告 `go 1.24.0`，因此只使用 1.24 子集，僅 `Readlink` 以 build tag 分流。
     * `os.Root` 會跟隨指向 root 內部的 symlink，因此工具層先自行解析 symlink，再以「真實路徑」比對隱藏與保護規則，避免以 alias 繞過 `ProtectedPaths`。
   * **消費端（Consumer / Tester）**：在 GCE Linux 環境以 `bubblewrap` 隔離 build／test 執行（隱藏 `$HOME`、預設斷網、白名單重建 `env`，**嚴禁透傳完整 `os.environ`**）。
   * **憑證合規**：絕不將第三方 CLI 的 OAuth Token 匯出或轉接至自製 HTTP Client；`NativeGoAgent` 僅使用標準 API Key／Vertex AI／合規端點，官方訂閱額度僅透過各家官方 CLI 二進位檔於沙盒外授權通道呼叫。
@@ -41,7 +41,8 @@ synklor/
 ├── Makefile                     # 複合確定性檢查指令 (check: gofmt + go vet + go test -race)
 ├── cmd/
 │   └── synklor/
-│       └── main.go              # CLI 入口：start, status, resume, approve, rollback, tool
+│       ├── main.go              # CLI 入口與 `tool` 橋接子指令
+│       └── commands.go          # start, status, resume, approve, rollback 與 exit code
 ├── internal/
 │   ├── workspace/               # Git Worktree (synklor-<id>)、PID Lock、檔案樹 Hash 指紋、峰值 Checkpoint Tag
 │   │   ├── git.go               # 停用 hooks、白名單 env 的 git 執行器
@@ -81,12 +82,17 @@ synklor/
 │   │   └── supplychain.go       # System One 外部 Gate：比對 lockfile diff、抽 metadata 來源標註與安檢
 │   ├── engine/                  # 外迴圈狀態機與熔斷器 (Outer Loop & Circuit Breakers)
 │   │   ├── orchestrator.go      # Stage A (Council Review) 與 Stage B (Write-Test-Critic) 主迴圈
+│   │   ├── state.go             # state.json：狀態碼、步驟與跨行程續跑所需的進度
+│   │   ├── turn.go              # 單一 Agent 的 Turn 序列 (ask_human / request_test 後續跑)
+│   │   ├── prompts.go           # 各角色極簡 Prompt 與 submit_result Schema
 │   │   ├── council.go           # 結構 2：使用 errgroup 併發執行多視角 Reviewers 與結果匯總
 │   │   └── circuit_breaker.go   # 6 大 Checkpoint、峰值回滾與 Hash 綁定 Verdict
 │   └── config/
 │       └── config.go            # 模型備援鏈、外殼開關 (Build to Delete)、SYNKLOR_* 環境變數
 ├── docs/
-│   └── SPEC.md                  # 本架構規格書
+│   ├── SPEC.md                  # 本架構規格書
+│   ├── coding_agent_management_reference.md
+│   └── config.example.json      # 可直接修改使用的設定範例 (由測試驗證可解析)
 └── go.mod
 ```
 
@@ -98,7 +104,7 @@ synklor/
 
 | 檔案名稱 | 讀寫權限 | 結構與用途說明 |
 | :--- | :--- | :--- |
-| `spec.json` | **Immutable（Checkpoint 1 確認後鎖死唯讀，並以 `spec.sha256` 封印，事後竄改會在載入時報錯）** | 記錄初始任務目標（`Goal`）、階段模式（`Mode: review` 或 `implement`）、角色與模型綁定、外殼模組開關（`HarnessFlags`）、驗收條件清單（`AcceptanceCriteria`）、受保護禁止修改路徑（`ProtectedPaths`）以及 `AllowRepoContext: bool`。 |
+| `spec.json` | **Immutable（Checkpoint 1 確認後鎖死唯讀，並以 `spec.sha256` 封印，事後竄改會在載入時報錯）** | 記錄初始任務目標（`Goal`）、階段模式（`Mode: review` 或 `implement`）、角色與模型綁定、外殼模組開關（`HarnessFlags`）、驗收條件清單（`AcceptanceCriteria`）、受保護禁止修改路徑（`ProtectedPaths`）、人類於 Checkpoint 1 明確解除保護的檔案（`released_paths`，例如任務本來就要改既有測試時）以及 `AllowRepoContext: bool`。 |
 | `decisions.jsonl` | **Append-Only（只准追加 Row）** | 每一行是一筆不可抹除的 `DecisionRecord`，記錄中途拍板事項（人類於 Inbox 的回覆、已批准的新增套件、已排除的假設、Fallback 切換紀錄）。 |
 | `active-context.md` | **Derived（每輪啟動前由 Go 重新編譯）** | 由 `Compiler` 讀取 `spec.json` 與 `decisions.jsonl` 產生的**極簡** Markdown 區塊（嚴格控制長度避免推理稅），置頂注入每輪 System Prompt 尾端，繞過任何對話歷史壓縮。 |
 | `tool-audit.jsonl` | **Append-Only（僅 Go 引擎寫入）** | 記錄每一次真實執行的 Tool Call、輸入參數雜湊、Exit Code 與變更檔案清單；每列含前一列雜湊（hash chain），修改、刪除或重排既有列會在驗證時報錯。Critic 驗收與人類審查以此為真相來源，防範模型提交不實回報。 |
@@ -267,19 +273,67 @@ type Runner interface {
 ### 3.5 外迴圈拓撲、峰值回滾與 6 大熔斷檢查點 (`internal/engine`)
 
 #### 歷史峰值回滾（High-Water Mark Rollback）
-* 每當某輪通過外部測試里程碑或通過率創高，Go 引擎自動記錄該 Worktree Commit 為 `high_water_mark`（並綁定內容 SHA-256）。
-* 若後續輪次發生分數退步、連續空轉或乒乓死結，熔斷器停止空轉並提供 `synklor rollback <id>` 一鍵退回歷史峰值。
+* 每當某輪測試全數通過或通過率創高，Go 引擎自動記錄該 Worktree Commit 為 `high_water_mark`（git tag，並綁定內容 SHA-256）。改動前的基準測試（round 0）不算峰值；沒有任何測試執行到（例如停在 `gofmt`）時通過率為未知，不參與比較。
+* 若後續輪次發生分數退步、連續空轉或乒乓死結，熔斷器停止空轉並提供 `synklor rollback <id>` 一鍵退回歷史峰值；尚無峰值時退回 Base Commit。回滾後會驗證 tag 與內容雜湊，不符即報錯。
+
+#### 流程
+
+```text
+review:    plan → [Checkpoint 1] → council → synthesis → finish
+implement: plan → [Checkpoint 1] → council → synthesis → baseline → ┌ worker → gate → test → critic ┐ → finish
+                                                                    └──────── 未通過則下一輪 ────────┘
+```
+
+* `gate` 依序執行 Integrity Guard（Breaker 5）與供應鏈安檢（Checkpoint 2），**兩者都在執行任何被改動的程式之前**；Worker 以 `request_test` 要求的測試也先經過同一道 gate。
+* 測試全數通過才會進入 Critic。Critic 必須逐條列出驗收條件；缺漏或未達成任何一條，即使 verdict 為 approve 也視為退件。核可只對「剛通過測試的那份內容 SHA-256」有效。
+* Critic 取得的是引擎自己的稽核資料；`tool-audit.jsonl` 雜湊鏈驗證失敗，或有檔案變更卻沒有對應的編輯紀錄時，直接報錯停止。
+* 唯讀步驟前後比對 Worktree 指紋，有變動即報錯。
+* 使用者的 Repo checkout 不會被改動。`implement` 完成後移除 Worktree、保留分支 `synklor/<run-id>` 供人類自行合併；分支內的中間 commit 標示為 `not verified`，以 `report.md` 的結論為準。`review` 完成後連同分支一併移除。
+
+#### 狀態持久化
+
+`state.json` 於每個步驟與每個 Agent Turn 後以原子寫入更新；步驟完成後才推進，因此行程被強殺後以 `synklor resume <id>` 重做未完成的步驟（未提交的檔案先還原到 Turn 起點），已完成的 Reviewer 不會重跑。設定檔於 `start` 時複製進 Run 目錄。同一 Run 以 `synklor.lock` 保證單一行程。
+
+除下表的停止狀態外，另有 `RUNNING`、`READY`（決策已記錄，等待 `resume`）、`FAILED`（技術性失敗或中斷，可 `resume`）與 `COMPLETED`。
 
 #### 6 大硬性停頓與熔斷檢查點
 
 | 編號 | 觸發條件 | 停止狀態碼 | 恢復（`synklor resume`）行為 |
 | :--- | :--- | :--- | :--- |
-| **Checkpoint 1** | Planner 產出初始 `spec.json` 後 | `WAITING_SPEC_APPROVAL` | 確認或微調 `spec.json` 後執行 `synklor resume <id>`，鎖定唯讀並開跑。 |
-| **Checkpoint 2** | System One 供應鏈安檢攔截到非常見或具風險之新增套件 | `WAITING_DEP_APPROVAL` | 檢視外部抽取的風險報告後執行 `synklor resume <id> --approve-dep <pkg>` 或拒絕。 |
-| **Checkpoint 3** | 任一 Agent 呼叫 `ask_human`（且不在 `decisions.jsonl` 中） | `WAITING_HUMAN_ANSWER` | 執行 `synklor resume <id> -m "回覆內容"`，寫入 `decisions.jsonl` 並重編譯 `active-context.md`。 |
-| **Breaker 4** | **乒乓死結／峰值退化**：Worktree 內容 SHA-256 重複、連續兩輪測試失敗摘要相同、或通過率低於歷史峰值 | `HALTED_OSCILLATION` | 停止空轉，顯示與歷史峰值差異，可執行 `synklor rollback <id>` 或寫入新指導後繼續。 |
-| **Breaker 5** | **範圍膨脹／Checker 違規**：`git diff --stat` 超標、修改受保護測試檔、或新增 `t.Skip` 弱化斷言 | `HALTED_SCOPE_CREEP` | 攔截提交，要求人類確認放寬 Scope 或強制 Rollback 該輪修改。 |
-| **Breaker 6** | **平行 Council 50-50 死鎖 / 達最大輪數 / 全備援額度耗盡** | `HALTED_DEADLOCK` / `PAUSED_QUOTA` | 觀點互斥時由人類裁決寫入 `decisions.jsonl`；額度耗盡時保留已完成節點，恢復後無損續跑。 |
+| **Checkpoint 1** | Planner 產出初始 `spec.json` 後（以 `--criterion` 給定驗收條件時略過 Planner，仍須確認） | `WAITING_SPEC_APPROVAL` | 確認或直接編輯 `spec.json` 後執行 `synklor resume <id>`，驗證內容、鎖定唯讀並開跑。 |
+| **Checkpoint 2** | System One 供應鏈安檢攔截到不在 `trusted_packages` 或具風險之新增套件 | `WAITING_DEP_APPROVAL` | `--approve-dep <pkg>` 只核准該版本（可重複）；或以 `-m "理由"` 拒絕，捨棄該輪修改並開始下一輪。 |
+| **Checkpoint 3** | 任一 Agent 呼叫 `ask_human`（且不在 `decisions.jsonl` 中） | `WAITING_HUMAN_ANSWER` | `-m "回覆內容"` 寫入 `decisions.jsonl` 並重編譯 `active-context.md`；多個平行提問依序回答，相同問題一次解決。 |
+| **Breaker 4** | **乒乓死結／峰值退化**：Worktree 內容 SHA-256 與先前輪次重複、連續兩輪測試失敗摘要相同、或通過率低於歷史最佳 | `HALTED_OSCILLATION` | 顯示與歷史峰值差異；`synklor rollback <id>`，或以 `-m` 寫入新指導後繼續（清除重複偵測的歷史，保留峰值）。 |
+| **Breaker 5** | **範圍膨脹／Checker 違規**：變更檔案數或行數超標、修改受保護檔案、新增 `t.Skip`、弱化斷言，或 Base 測試消失 | `HALTED_SCOPE_CREEP` | `--allow-scope` 只接受**當下列出**的違規（超標時上限放寬到目前大小，再增長會再次停止）；或以 `-m` 捨棄該輪修改。兩者擇一。 |
+| **Breaker 6** | **平行 Council 平手且證據無法裁決 / Council 反對實作該目標 / 達最大輪數 / 全備援額度耗盡** | `HALTED_DEADLOCK` / `PAUSED_QUOTA` | 平手先重審至 `max_council_rounds`，之後由人類以 `-m` 裁決並寫入 `decisions.jsonl`；達最大輪數時 `-m` 再給一份輪數額度。額度耗盡時保留已完成節點，直接 `resume` 續跑。 |
+
+#### CLI
+
+| 指令 | 作用 |
+| :--- | :--- |
+| `synklor start --repo <dir> --mode review\|implement --goal <text> [--criterion <text>]… [--base HEAD]` | 建立 Run，執行到 Checkpoint 1 |
+| `synklor status [<id>]` | 列出所有 Run，或顯示單一 Run 的狀態與下一步 |
+| `synklor resume <id> [-m <text>] [--approve-dep <pkg>]… [--allow-scope]` | 套用決策並續跑 |
+| `synklor approve <id> [--dep <pkg>]… [--scope]` | 只記錄核准，不續跑 |
+| `synklor rollback <id>` | 退回歷史峰值，等待 `resume` |
+
+* Exit code：`0` 完成或停在 Checkpoint、`1` 錯誤、`2` 用法錯誤、`3` 熔斷停止或額度暫停。
+* `start` 需要設定檔：`--config` 或 `SYNKLOR_CONFIG`，缺少即報錯。狀態目錄為 `--state-dir` 或 `SYNKLOR_STATE_DIR`，未指定時為目前目錄的 `.synklor`。
+
+#### 外殼開關（Build to Delete）
+
+設定檔的 `harness` 必須明確給出三個開關，缺任何一個即報錯：
+
+| 開關 | 關閉時 |
+| :--- | :--- |
+| `council` | `review` 改由單一 Reviewer 涵蓋所有觀點；`implement` 略過 Stage A |
+| `middleware` | `NativeGoAgent` 不注入剩餘步數等提醒 |
+| `active_context` | 不編譯、不注入 `active-context.md`；帳本仍照常寫入 |
+
+#### 相依與限制
+
+* 唯一第三方套件為 `golang.org/x/sync` v0.19.0（`errgroup`），是仍支援 Go 1.24 的最後一版；它要求 `go.mod` 寫成 `go 1.24.0`。
+* Tester 沙盒內禁止再建立 user namespace，因此 Synklor 自己的沙盒測試無法在 Synklor 的 Tester 內執行。
 
 ## 4. 實作順序（Milestones）與雙環境協作流程
 

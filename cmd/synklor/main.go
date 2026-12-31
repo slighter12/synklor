@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/slighter12/synklor/internal/tools"
 )
@@ -16,6 +19,11 @@ Usage:
   synklor [command]
 
 Commands:
+  start     Create a run and stop at its spec for approval
+  status    List runs, or show one run and what it waits for
+  approve   Record an approval without continuing the run
+  resume    Continue a run, optionally with an answer or approval
+  rollback  Return a run's worktree to its best tested version
   tool      Serve one tool call for an external agent (used by the CLI bridge)
   version   Print version information
   help      Show this help message
@@ -56,6 +64,10 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return fail(stderr, 1, err.Error())
 		}
 		return 0
+	case "start", "status", "approve", "resume", "rollback":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runCommand(ctx, args[0], args[1:], stdout, stderr)
 	default:
 		if _, err := fmt.Fprintf(stderr, "synklor: unknown command %q (run 'synklor --help' for usage)\n", args[0]); err != nil {
 			return 1

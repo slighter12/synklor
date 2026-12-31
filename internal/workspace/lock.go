@@ -45,5 +45,9 @@ func AcquireLock(path string) (*Lock, error) {
 }
 
 // Release drops the lock. The file stays: unlinking it would let two processes
-// lock different inodes of the same path.
-func (l *Lock) Release() error { return l.f.Close() }
+// lock different inodes of the same path. The explicit unlock matters: a child
+// process that is being forked right now holds a copy of the descriptor until it
+// executes its program, and closing ours alone would leave the lock in place.
+func (l *Lock) Release() error {
+	return errors.Join(syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN), l.f.Close())
+}

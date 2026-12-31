@@ -33,6 +33,7 @@ type Spec struct {
 	Harness            config.HarnessFlags `json:"harness"`
 	AcceptanceCriteria []string            `json:"acceptance_criteria"`
 	ProtectedPaths     []string            `json:"protected_paths"`
+	ReleasedPaths      []string            `json:"released_paths,omitempty"` // protected files a human opened for this run
 	AllowRepoContext   bool                `json:"allow_repo_context"`
 }
 
