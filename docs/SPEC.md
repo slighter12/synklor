@@ -15,7 +15,9 @@
 * **Build to Delete（模組化可拔除外殼）**：前沿大模型在過度干預的外殼下反而會降分或浪費推理稅，而中小模型才需要結構化拐杖。`synklor` 的外殼元件（平行 Council、Middleware 提醒、`active-context.md` 注入）皆設計為可開關／可拔除模組，並避免 System Prompt、Memory 與 Middleware 三處重複催促收尾。
 * **防失憶三層記憶（Event-Sourced Memory）**：將「不可異動規格（Immutable Spec）」與「中途決策軌跡（Append-Only Decision Ledger）」獨立於對話歷史之外，每輪編譯精簡版 `active-context.md` 注入頂層 Context，徹底免疫 Context Compaction 造成的授權失憶。
 * **雙端硬隔離與沙盒內零憑證（Writer + Consumer Isolation）**：
-  * **寫入端（Writer）**：利用 Go 1.24+ 標準庫 `os.Root`（`os.OpenRoot`）鎖死 Git Worktree 讀寫邊界，唯讀階段 `.git` 保持 read-only 防惡意 git hook 逃逸。
+  * **寫入端（Writer）**：利用 Go 1.24+ 標準庫 `os.Root`（`os.OpenRoot`）鎖死 Git Worktree 讀寫邊界；`.git` 對所有角色、所有階段一律不可讀寫，且引擎自身的 git 指令以 `core.hooksPath=/dev/null`、`core.fsmonitor=false` 執行，防惡意 git hook 逃逸。
+    * **API 子集限制（實測 `go doc os.Root` 與 `$GOROOT/api/go1.24.txt`、`go1.25.txt`）**：Go 1.24 的 `os.Root` 只有 `Create/Open/OpenFile/OpenRoot/Mkdir/Remove/Stat/Lstat/FS/Name/Close`；`ReadFile/WriteFile/MkdirAll/RemoveAll/Rename/Readlink/Symlink/Chmod` 等自 Go 1.25 才提供。`go.mod` 宣告 `go 1.24`，因此只使用 1.24 子集，僅 `Readlink` 以 build tag 分流。
+    * `os.Root` 會跟隨指向 root 內部的 symlink，因此工具層先自行解析 symlink，再以「真實路徑」比對隱藏與保護規則，避免以 alias 繞過 `ProtectedPaths`。
   * **消費端（Consumer / Tester）**：在 GCE Linux 環境以 `bubblewrap` 隔離 build／test 執行（隱藏 `$HOME`、預設斷網、白名單重建 `env`，**嚴禁透傳完整 `os.environ`**）。
   * **憑證合規**：絕不將第三方 CLI 的 OAuth Token 匯出或轉接至自製 HTTP Client；`NativeGoAgent` 僅使用標準 API Key／Vertex AI／合規端點，官方訂閱額度僅透過各家官方 CLI 二進位檔於沙盒外授權通道呼叫。
 * **Checker 不可變與獨立稽核（Verification Integrity）**：驗收測試與 Linter 規則鎖定於 Base Branch 或外部唯讀路徑，禁止 Worker 修改或弱化測試斷言；Go 引擎獨立寫入不可竄改的 `tool-audit.jsonl`，Critic 驗收不單信 Agent 的最終回報。
@@ -42,8 +44,11 @@ synklor/
 │       └── main.go              # CLI 入口：start, status, resume, approve, rollback, tool
 ├── internal/
 │   ├── workspace/               # Git Worktree (synklor-<id>)、PID Lock、檔案樹 Hash 指紋、峰值 Checkpoint Tag
+│   │   ├── git.go               # 停用 hooks、白名單 env 的 git 執行器
 │   │   ├── worktree.go
-│   │   └── lock.go
+│   │   ├── fingerprint.go       # 檔案樹 SHA-256
+│   │   ├── protect.go           # ProtectedPaths 比對 (工具層與 Integrity Guard 共用)
+│   │   └── lock.go              # flock + PID (行程死亡自動釋放，無 stale lock)
 │   ├── memory/                  # 防失憶三層記憶系統 + 獨立稽核日誌
 │   │   ├── spec.go              # 第 1 層：Immutable Spec (spec.json) 讀寫與唯讀鎖定
 │   │   ├── ledger.go            # 第 2 層：Append-Only Decision Log (decisions.jsonl)
@@ -53,6 +58,7 @@ synklor/
 │   │   ├── types.go             # Runner Interface, TurnRequest, TurnResult, ErrorKind
 │   │   ├── fallback.go          # 錯誤分類器 (429/Quota/Timeout) 與 Turn 邊界 Fallback 切換器
 │   │   ├── env.go               # 白名單乾淨環境變數建構器 (嚴禁透傳完整 os.environ)
+│   │   ├── proc.go              # 子程序統一入口：Setpgid、context 取消即強殺整個 Process Group
 │   │   ├── native/              # Track 1: 自製 Go 原生 ReAct Loop (Messages + Tool 迴圈)
 │   │   │   ├── loop.go
 │   │   │   └── provider.go      # 標準 API Key / Vertex / 相容端點 HTTP Client
@@ -61,6 +67,7 @@ synklor/
 │   │       ├── claude.go        # claude -p --bare + Fail-Closed Sandbox 檢查 (預留擴充)
 │   │       └── codex.go         # codex exec --json --ignore-user-config + network_proxy 檢查 (預留擴充)
 │   ├── tools/                   # 極簡受控工具箱 (不常駐肥大 MCP，優先輕量 CLI / 3–5 核心工具)
+│   │   ├── schema.go            # JSON Schema 子集驗證器 (不支援的關鍵字直接報錯)
 │   │   ├── registry.go          # 依角色 (Planner/Reviewer/Worker/Critic) 動態組裝可用 Tools
 │   │   ├── fs_sandbox.go        # 基於 os.OpenRoot(worktree) 的 read_file, list_dir, search_text, apply_patch
 │   │   └── control_tools.go     # submit_result (含 JSON Schema + implicit_decisions 驗證), ask_human, request_test
@@ -88,10 +95,10 @@ synklor/
 
 | 檔案名稱 | 讀寫權限 | 結構與用途說明 |
 | :--- | :--- | :--- |
-| `spec.json` | **Immutable（Checkpoint 1 確認後鎖死唯讀）** | 記錄初始任務目標（`Goal`）、階段模式（`Mode: review` 或 `implement`）、角色與模型綁定、外殼模組開關（`HarnessFlags`）、驗收條件清單（`AcceptanceCriteria`）、受保護禁止修改路徑（`ProtectedPaths`）以及 `AllowRepoContext: bool`。 |
+| `spec.json` | **Immutable（Checkpoint 1 確認後鎖死唯讀，並以 `spec.sha256` 封印，事後竄改會在載入時報錯）** | 記錄初始任務目標（`Goal`）、階段模式（`Mode: review` 或 `implement`）、角色與模型綁定、外殼模組開關（`HarnessFlags`）、驗收條件清單（`AcceptanceCriteria`）、受保護禁止修改路徑（`ProtectedPaths`）以及 `AllowRepoContext: bool`。 |
 | `decisions.jsonl` | **Append-Only（只准追加 Row）** | 每一行是一筆不可抹除的 `DecisionRecord`，記錄中途拍板事項（人類於 Inbox 的回覆、已批准的新增套件、已排除的假設、Fallback 切換紀錄）。 |
 | `active-context.md` | **Derived（每輪啟動前由 Go 重新編譯）** | 由 `Compiler` 讀取 `spec.json` 與 `decisions.jsonl` 產生的**極簡** Markdown 區塊（嚴格控制長度避免推理稅），置頂注入每輪 System Prompt 尾端，繞過任何對話歷史壓縮。 |
-| `tool-audit.jsonl` | **Append-Only（僅 Go 引擎寫入）** | 記錄每一次真實執行的 Tool Call、輸入參數雜湊、Exit Code 與變更檔案清單。Critic 驗收與人類審查以此為真相來源，防範模型提交不實回報。 |
+| `tool-audit.jsonl` | **Append-Only（僅 Go 引擎寫入）** | 記錄每一次真實執行的 Tool Call、輸入參數雜湊、Exit Code 與變更檔案清單；每列含前一列雜湊（hash chain），修改、刪除或重排既有列會在驗證時報錯。Critic 驗收與人類審查以此為真相來源，防範模型提交不實回報。 |
 
 ```go
 package memory
@@ -138,12 +145,14 @@ const (
 	ErrAuthExpired    ErrorKind = "auth_expired"     // Token 過期 -> 嘗試下一個 Backend 或暫停
 	ErrContextTooLong ErrorKind = "context_overflow" // 爆 Token -> 觸發強制脫水後重試
 	ErrSchemaInvalid  ErrorKind = "schema_invalid"   // 輸出不符 JSON Schema -> 同一 Session 內打回重送
+	ErrFatal          ErrorKind = "fatal"            // 設定錯誤或本機故障 -> 不重試、不切換
 )
 
 type TurnRequest struct {
 	RunID        string
 	Round        int
 	Role         string         // planner, reviewer, worker, critic, tester_summarizer
+	Label        string         // 區分同角色的平行 Agent，並作為結果檔名 (<label>-result.json)
 	WorktreePath string         // 受 os.Root 保護的工作區路徑
 	SystemPrompt string         // 極簡 Role Prompt + active-context.md
 	UserMessage  string
@@ -177,11 +186,11 @@ type Runner interface {
 
 遵循極簡工具鏈原則，**不常駐 20+ 工具的肥大 MCP Server**（避免每次會話白耗 13K–18K Tokens），只提供 3–5 個高內聚核心工具，且全部自動寫入 `tool-audit.jsonl`：
 
-1. **`read_file` / `list_dir` / `search_text`**：鎖死於 `os.OpenRoot(worktree)` 內；`AllowRepoCtx == false` 時過濾受測專案的 `CLAUDE.md`、`AGENTS.md`、`.cursorrules`。
-2. **`apply_patch`（僅 Stage B `Worker` 可用）**：檢查目標路徑是否觸碰 `ProtectedPaths`（預設鎖死 `.git/`、CI 設定與 Base Branch 驗收測試檔）。
+1. **`read_file` / `list_dir` / `search_text`**：鎖死於 `os.OpenRoot(worktree)` 內；`AllowRepoCtx == false` 時過濾受測專案的 `CLAUDE.md`、`AGENTS.md`、`.cursorrules`（含 `CLAUDE.local.md`、`AGENTS.override.md`、`GEMINI.md`、`.windsurfrules`、`copilot-instructions.md` 與 `.claude/`、`.codex/`、`.cursor/`、`.pi/`、`.agents/` 目錄），讀取、列目錄、搜尋與寫入皆適用。
+2. **`apply_patch`（僅 Stage B `Worker` 可用）**：以 `edits: [{path, op: create|update|delete, old_text, new_text}]` 表達，`old_text` 必須恰好出現一次，整批驗證通過才寫入（全有或全無）；檢查目標路徑是否觸碰 `ProtectedPaths`（預設鎖死 `.git/`、CI 設定與 Base Branch 驗收測試檔）。
 3. **`request_test`**：傳入確定性測試規格（`TargetPackage`、`TestFilter`、`MeasureTiming`），由 Go Orchestrator 轉交 `Tester` 執行複合指令（如 `gofmt && go vet && go test -race`）一次回傳，避免無謂來回呼叫 LLM。
 4. **`ask_human`**：先檢索 `decisions.jsonl` 去重；全新問題則暫停等待人類回覆。
-5. **`submit_result`**：驗證 Payload 符合 `ResultSchema`（**必填 `implicit_decisions` 陣列**），失敗當場在 Tool Result 報錯要求修正，成功則寫入 `.synklor/runs/<repo>/<run-id>/rounds/round-NNN/<role>-result.json` 並附帶內容 SHA-256 雜湊。
+5. **`submit_result`**：驗證 Payload 符合 `ResultSchema`（**必填 `implicit_decisions` 陣列**），失敗當場在 Tool Result 報錯要求修正，成功則寫入 `.synklor/runs/<repo>/<run-id>/rounds/round-NNN/<label>-result.json`，附帶結果 SHA-256 與提交當下的 Worktree 內容 SHA-256。
 
 ### 3.4 專屬 Tester：消費端隔離 ＋ Checker 不可變 ＋ System One 供應鏈安檢 (`internal/tester`)
 
