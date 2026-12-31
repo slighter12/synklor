@@ -263,3 +263,22 @@ var inputSchemas = map[string]map[string]any{
 		"context":  str("What the human needs to know to decide"),
 	}),
 }
+
+// TurnResult converts a finished outcome. It fails when the turn has not ended.
+func (o Outcome) TurnResult(s Session, backend string, tokens int) (*agent.TurnResult, error) {
+	if !o.Done() {
+		return nil, errors.New("the agent stopped without calling submit_result")
+	}
+	hash := o.ContentHash
+	if hash == "" {
+		var err error
+		if hash, err = workspace.Fingerprint(s.WorktreePath); err != nil {
+			return nil, err
+		}
+	}
+	return &agent.TurnResult{
+		SubmittedJSON: o.Submitted, ImplicitDecisions: o.ImplicitDecisions,
+		AskHuman: o.AskHuman, TestRequest: o.TestRequest,
+		BackendUsed: backend, ContentHash: hash, TokenUsage: tokens,
+	}, nil
+}

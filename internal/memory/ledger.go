@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/slighter12/synklor/internal/agent"
 )
 
 // DecisionCategory classifies a ledger row.
@@ -89,4 +91,14 @@ func (l *Ledger) Answer(question string) (DecisionRecord, bool, error) {
 
 func normalizeQuestion(q string) string {
 	return strings.TrimRight(strings.Join(strings.Fields(strings.ToLower(q)), " "), "?？.。!！ ")
+}
+
+// FallbackDecision describes a backend switch as a ledger row.
+func FallbackDecision(ev agent.SwitchEvent) DecisionRecord {
+	return DecisionRecord{
+		Round:    ev.Round,
+		Category: CatFallbackEvent,
+		Decision: fmt.Sprintf("%s switched from %s to %s after %s: %s", ev.Role, ev.From, ev.To, ev.Kind, ev.Reason),
+		Enforce:  "none",
+	}
 }

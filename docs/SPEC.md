@@ -61,13 +61,16 @@ synklor/
 │   │   ├── proc.go              # 子程序統一入口：Setpgid、context 取消即強殺整個 Process Group
 │   │   ├── native/              # Track 1: 自製 Go 原生 ReAct Loop (Messages + Tool 迴圈)
 │   │   │   ├── loop.go
-│   │   │   └── provider.go      # 標準 API Key / Vertex / 相容端點 HTTP Client
+│   │   │   └── provider.go      # Anthropic Messages 與 OpenAI 相容格式 (含 Vertex AI) HTTP Client
 │   │   └── clidriver/           # Track 2: 外部無雜音 CLI 包裝器
-│   │       ├── pi.go            # pi -p --mode json -ne -ns -np -nc (白名單載入 auth/tool ext)
-│   │       ├── claude.go        # claude -p --bare + Fail-Closed Sandbox 檢查 (預留擴充)
-│   │       └── codex.go         # codex exec --json --ignore-user-config + network_proxy 檢查 (預留擴充)
+│   │       ├── run.go           # 共用：白名單 env、隔離 HOME、輸出上限、失敗分類
+│   │       ├── pi.go            # pi -p --mode json + 完整零雜音旗標 (見 3.2)
+│   │       ├── bridge.ts        # Pi extension：把工具呼叫轉給 `synklor tool <name>`
+│   │       ├── claude.go        # claude -p --bare|--safe-mode + Fail-Closed Sandbox 檢查 (僅唯讀角色)
+│   │       └── codex.go         # codex exec --json --ignore-user-config + permission profile (僅唯讀角色)
 │   ├── tools/                   # 極簡受控工具箱 (不常駐肥大 MCP，優先輕量 CLI / 3–5 核心工具)
 │   │   ├── schema.go            # JSON Schema 子集驗證器 (不支援的關鍵字直接報錯)
+│   │   ├── bridge.go            # `synklor tool` 的跨行程工具 Session (供 CLI Driver 橋接)
 │   │   ├── registry.go          # 依角色 (Planner/Reviewer/Worker/Critic) 動態組裝可用 Tools
 │   │   ├── fs_sandbox.go        # 基於 os.OpenRoot(worktree) 的 read_file, list_dir, search_text, apply_patch
 │   │   └── control_tools.go     # submit_result (含 JSON Schema + implicit_decisions 驗證), ask_human, request_test
@@ -177,10 +180,36 @@ type Runner interface {
 }
 ```
 
+**`FallbackRunner` 行為**：
+
+| ErrorKind | 處置 |
+| :--- | :--- |
+| `transient` | 同一 Backend 依設定的退避時間重試；次數用盡則回報，不切換 |
+| `quota_exhausted` / `auth_expired` | 先寫入 `decisions.jsonl`（`fallback_event`），再把 Worktree 還原至 Turn 起點，由下一個 Backend 從頭執行整個 Turn；全鏈耗盡回報 `ErrChainExhausted` |
+| `context_overflow` | 壓縮 `UserMessage` 後於同一 Backend 重試一次 |
+| `schema_invalid` | 附上錯誤原因於同一 Backend 重試一次 |
+| `fatal` | 立即停止 |
+
+**`NativeGoAgent`**：支援 `anthropic`（`POST /v1/messages`）與 `openai`（`POST /chat/completions`，含 Vertex AI 相容端點）兩種格式。Assistant 訊息逐位元重播、歷史只追加；`max_tokens` 截斷或 `refusal` 的回應不執行任何工具；不跟隨 HTTP redirect（避免金鑰外洩）；拒絕 `sk-ant-oat*` 訂閱 OAuth Token。
+
 #### 各家 CLI Driver 零雜音與避坑規範 (`internal/agent/clidriver/`)
-* **`PiCLIDriver` (`pi.go`)**：固定帶 `-p --mode json -ne -ns -np -nc`（關閉自動探索），僅顯式掛載 `SYNKLOR_PI_AUTH_EXT` 與輕量工具橋接（[Pi CLI 官方文件](https://pi.dev/docs/latest/cli)）。
-* **`ClaudeCLIDriver` (`claude.go`，預留)**：帶 `-p --bare --output-format json`，並確認 Fail-Closed 沙盒條件（`sandbox.failIfUnavailable: true`、`allowUnsandboxedCommands: false`、`permissions.blockReadsOutsideWorkingDirectories: true`）（[Claude Code CLI 參考文件](https://code.claude.com/docs/zh-TW/cli-reference)）。
-* **`CodexCLIDriver` (`codex.go`，預留)**：帶 `exec --json --ignore-user-config`，使用新版 permission profiles 時禁止混用舊版 `sandbox_mode`，且開啟網路白名單時必須同步確認 `[features] network_proxy = true`（[Codex 非互動模式文件](https://learn.chatgpt.com/docs/non-interactive-mode)）。
+
+以下皆以實際 CLI 對本機假 API 實測（`go test -tags realcli ./internal/agent/clidriver`，需自備 CLI）。
+
+* **`PiCLIDriver` (`pi.go`，實測 pi 1.12.0，套件 `@earendil-works/pi-coding-agent`，需 Node ≥ 22.19)**：
+  * `-p --mode json -ne -ns -np -nc` **不足以達成零雜音**：內建 `read/bash/edit/write` 仍啟用、agent 目錄的 `SYSTEM.md`／`APPEND_SYSTEM.md` 仍會載入、已信任專案的 `.pi/` 仍會載入。因此另加 `-na`（忽略專案信任）、`-nbt`（停用內建工具）、`-t <白名單>`、`--no-mcp`、`--no-themes`、`--no-session`、`--offline`、`--agent-dir`、`--system-prompt <檔案>`、`--append-system-prompt ""`。
+  * **JSON 模式在模型請求失敗（如 429）時仍以 exit 0 結束**，必須讀最後一則 assistant `message_end` 的 `stopReason`／`errorMessage`。
+  * 只以 `-e` 掛載工具橋接與 `SYNKLOR_PI_AUTH_EXT`；`cwd` 為隔離的空 `HOME`，不是 Worktree（[CLI](https://pi.dev/docs/latest/cli)）。
+* **`ClaudeCLIDriver` (`claude.go`，實測 claude 2.1.358)**：
+  * `--bare` **不讀取任何登入憑證**，只接受 `ANTHROPIC_API_KEY`；使用訂閱額度必須改用 `--safe-mode`。兩者由 `auth: api_key | subscription` 明確指定；訂閱模式禁止同時給 `ANTHROPIC_API_KEY`（它會無聲優先於訂閱）。
+  * 失敗時輸出仍是 `"subtype":"success"`，只能信任 `is_error` 與 `api_error_status`。
+  * Fail-Closed：`sandbox.enabled`、`failIfUnavailable: true`、`allowUnsandboxedCommands: false`、`permissions.blockReadsOutsideWorkingDirectories: true`（需 ≥ 2.1.257，舊版會無聲忽略，故啟動前檢查版本）。Linux 沙盒另需 `bwrap` 與 `socat`，缺少時 CLI 拒絕啟動，`Preflight` 會先行回報（[CLI](https://code.claude.com/docs/en/cli-reference)、[Sandbox](https://code.claude.com/docs/en/sandbox-reference)）。
+* **`CodexCLIDriver` (`codex.go`，實測 codex 0.180.0)**：
+  * `exec --json --ignore-user-config` **仍會載入受測專案的 `AGENTS.md`**，須再加 `-c project_doc_max_bytes=0`；另加 `--ignore-rules --ephemeral --strict-config`。
+  * 使用 permission profile，禁止混用 `sandbox_mode`（`extra_config` 會拒絕此類保留鍵）。`network.enabled=true` 加網域白名單但沒有 `features.network_proxy=true` 時**白名單完全無效**（實測非白名單網域回 HTTP 200；加上後為 403），Driver 會同時設定兩者。
+  * Codex 自身安裝目錄若不在 `/usr` 下，須列入 `read_paths`，否則 profile 內無法執行（[非互動模式](https://learn.chatgpt.com/docs/non-interactive-mode)、[Permissions](https://learn.chatgpt.com/docs/permissions)）。
+* **Claude／Codex 的限制**：兩者用自己的讀檔工具，沒有工具橋接，所以只接受唯讀角色（Worker 會被拒絕）、不能呼叫 `ask_human`／`request_test`，其讀檔也不會出現在 `tool-audit.jsonl`；最終結果仍經由受稽核的 `submit_result` 驗證與寫入。
+* CLI 本身需要網路與官方登入，因此不在 Tester 的 `bubblewrap` 沙盒內執行；Synklor 不讀取也不複製其憑證。
 
 ### 3.3 極簡受控工具箱 (`internal/tools`)
 
@@ -251,7 +280,7 @@ type Runner interface {
    * `spec.json`、`decisions.jsonl`、`active-context.md` 編譯器與 `tool-audit.jsonl` 寫入器。
    * 基於 `os.OpenRoot` 的唯讀／受限寫入工具與 `submit_result`（含 `implicit_decisions`）驗證器。
 2. **Milestone 2：雙軌 Agent 執行器、乾淨 Env 與 Turn 級 Fallback (`internal/agent`)**
-   * `env.go` 白名單環境建構器、`NativeGoAgent` ReAct Loop、`PiCLIDriver`（`-ne -ns -np -nc`）與 `FallbackRunner`。
+   * `env.go` 白名單環境建構器、`NativeGoAgent` ReAct Loop、`PiCLIDriver`（零雜音旗標見 3.2）與 `FallbackRunner`。
 3. **Milestone 3：消費端隔離 Tester 與 System One 供應鏈安檢 (`internal/tester`)**
    * Checker 不可變守衛（攔截 `t.Skip` 與修改 Base 測試檔）、`lockfile` diff 安檢、`bubblewrap` 複合腳本執行器與 Log 脫水摘要器。
 4. **Milestone 4：外迴圈狀態機、平行 Council 與 CLI (`internal/engine` + `cmd/synklor`)**
